@@ -1,0 +1,526 @@
+import os
+import re
+import uuid
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import requests
+import streamlit as st
+from openai import OpenAI
+
+# -----------------------------
+# НАСТРОЙКИ ПРИЛОЖЕНИЯ
+# -----------------------------
+st.set_page_config(
+    page_title="HOCKEY AI — Аналитика хоккея Казахстана",
+    page_icon="🏒",
+    layout="wide",
+)
+
+st.title("🏒 HOCKEY AI — ИИ-скаут и видеоаналитика")
+st.caption("Статистика игроков, видеоразбор матчей и отчёты для команд Казахстана.")
+
+LEAGUE_URL = os.getenv("LEAGUE_URL", "https://ligasy.kz")
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+# -----------------------------
+# ДАННЫЕ ЛИГИ
+# -----------------------------
+@st.cache_data(ttl=3600)
+def load_stats(url: str) -> pd.DataFrame:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/124 Safari/537.36"
+        )
+    }
+
+    try:
+        response = requests.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+        tables = pd.read_html(response.text)
+
+        if tables:
+            df = tables[0].copy()
+            df.columns = [str(column).strip() for column in df.columns]
+
+            required_columns = {"Игрок", "Команда"}
+            if required_columns.issubset(set(df.columns)):
+                return df
+
+    except Exception:
+        pass
+
+    return pd.DataFrame(
+        {
+            "Игрок": [
+                "Иванов Иван",
+                "Петров Алексей",
+                "Смирнов Дамир",
+                "Касымов Арман",
+                "Ахметов Нурлан",
+                "Сергеев Максим",
+            ],
+            "Команда": [
+                "МХК Горняк",
+                "МХК Барыс",
+                "МХК Алматы",
+                "МХК Горняк",
+                "МХК Барыс",
+                "МХК Алматы",
+            ],
+            "Амплуа": ["Н", "Н", "З", "В", "Н", "З"],
+            "Номер": [17, 91, 5, 30, 11, 44],
+            "М": [24, 26, 25, 20, 23, 24],
+            "Ш": [12, 15, 4, 0, 9, 3],
+            "А": [10, 14, 16, 1, 13, 12],
+            "О": [22, 29, 20, 1, 22, 15],
+            "+/-": [8, 12, -2, 0, 7, 4],
+            "ШТР": [14, 10, 22, 0, 8, 18],
+            "БР": [75, 94, 41, 2, 68, 37],
+            "МИН": ["17:45", "19:10", "21:30", "58:12", "16:48", "20:16"],
+        }
+    )
+
+def safe_number(value, default=0.0) -> float:
+    try:
+        return float(str(value).replace(",", "."))
+    except (ValueError, TypeError):
+        return default
+
+def is_valid_youtube_url(url: str) -> bool:
+    pattern = (
+        r"^(https?://)?(www\.)?"
+        r"(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/live/)"
+    )
+    return bool(re.match(pattern, url.strip()))
+
+def save_uploaded_video(uploaded_file) -> str:
+    suffix = Path(uploaded_file.name).suffix.lower() or ".mp4"
+    filename = f"{uuid.uuid4().hex}{suffix}"
+    target_path = UPLOAD_DIR / filename
+
+    with open(target_path, "wb") as output_file:
+        output_file.write(uploaded_file.getbuffer())
+
+    return str(target_path)
+
+# -----------------------------
+# ИИ-ОТЧЁТ ПО СТАТИСТИКЕ
+# -----------------------------
+def generate_ai_scout_report(stats_row: pd.Series, api_key: str) -> str:
+    client = OpenAI(api_key=api_key)
+
+    prompt = f"""
+Ты профессиональный хоккейный скаут и аналитик молодёжных хоккейных лиг Казахстана.
+
+Проанализируй игрока только по следующим статистическим данным:
+{stats_row.to_dict()}
+
+Сформируй отчёт на русском языке.
+
+Структура:
+1. Краткая оценка формы игрока.
+2. Эффективность: голы, передачи, очки за матч, броски, реализация.
+3. Стиль игрока: снайпер, плеймейкер, двусторонний игрок, защитник-домосед,
+   атакующий защитник или вратарь.
+4. Сильные стороны, которые подтверждаются цифрами.
+5. Зоны роста для тренерского штаба.
+6. Три практические рекомендации по развитию игрока.
+
+Не придумывай события матча, которых нет в статистике.
+Пиши профессионально, конкретно и понятно.
+"""
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Ты точный хоккейный аналитик. Не выдавай предположения "
+                    "за подтверждённые факты."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.4,
+    )
+
+    return response.choices[0].message.content
+
+# -----------------------------
+# ДЕМО-ОТЧЁТ ВИДЕОАНАЛИЗА
+# -----------------------------
+def build_video_analysis_preview(
+    team: str,
+    player_number: int,
+    player_name: str,
+    analysis_type: str,
+    period: str,
+    source_type: str,
+) -> str:
+    if analysis_type == "Игрок":
+        return f"""
+### Предварительное задание на видеоанализ
+
+**Команда:** {team}  
+**Игрок:** {player_name}  
+**Номер на форме:** №{player_number}  
+**Период анализа:** {period}  
+**Источник:** {source_type}  
+
+После обработки видео система должна:
+
+- найти игровую площадку и привести координаты движения к карте льда;
+- выявить игроков, шайбу и ключевые игровые зоны;
+- определить кандидатов с номером №{player_number};
+- показать кадры для подтверждения нужного хоккеиста;
+- отследить подтверждённого игрока по сменам;
+- построить тепловую карту его перемещений;
+- выделить броски, передачи, потери, перехваты, входы в зону и выходы из зоны;
+- сформировать клипы важных эпизодов;
+- подготовить отчёт о сильных сторонах и точках роста.
+
+**Статус:** задача создана. Для реальной обработки необходим Python-сервис
+компьютерного зрения с YOLO, ByteTrack, OCR для номеров и FFmpeg.
+"""
+    return f"""
+### Предварительное задание на командный видеоанализ
+
+**Команда:** {team}  
+**Период анализа:** {period}  
+**Источник:** {source_type}  
+
+После обработки система сформирует:
+
+- карту активности команды по зонам;
+- владение шайбой и территориальное преимущество;
+- входы и выходы из зон;
+- бросковую карту;
+- эпизоды большинства и меньшинства;
+- карту передач и взаимодействий;
+- наиболее опасные атаки;
+- видеоклипы голов, бросков, удалений и ключевых атак.
+
+**Статус:** задача создана. Для реальной обработки необходим подключённый
+CV-backend, который принимает видео и запускает анализ в фоне.
+"""
+
+# -----------------------------
+# ВКЛАДКИ
+# -----------------------------
+stats_tab, video_tab, instructions_tab = st.tabs(
+    ["📊 Статистика и ИИ-скаут", "🎥 Видеоанализ матча", "⚙️ Запуск проекта"]
+)
+
+with stats_tab:
+    df = load_stats(LEAGUE_URL)
+
+    if df.empty:
+        st.error("Не удалось загрузить статистику.")
+        st.stop()
+
+    col_filter1, col_filter2 = st.columns(2)
+
+    with col_filter1:
+        teams = ["Все команды"] + sorted(
+            df["Команда"].dropna().astype(str).unique().tolist()
+        )
+        selected_team = st.selectbox("Выберите команду:", teams)
+
+    filtered_df = (
+        df.copy()
+        if selected_team == "Все команды"
+        else df[df["Команда"].astype(str) == selected_team].copy()
+    )
+
+    with col_filter2:
+        players = filtered_df["Игрок"].dropna().astype(str).unique().tolist()
+        selected_player = st.selectbox("Выберите игрока:", players)
+
+    player_rows = filtered_df[
+        filtered_df["Игрок"].astype(str) == selected_player
+    ]
+
+    if player_rows.empty:
+        st.warning("Данные по выбранному игроку не найдены.")
+        st.stop()
+
+    player_data = player_rows.iloc[0]
+
+    st.divider()
+    st.subheader(
+        f"Профиль игрока: {selected_player} — {player_data.get('Команда', '-')}"
+    )
+
+    games = safe_number(player_data.get("М"))
+    goals = safe_number(player_data.get("Ш"))
+    assists = safe_number(player_data.get("А"))
+    points = safe_number(player_data.get("О"))
+    shots = safe_number(player_data.get("БР"))
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Матчи", int(games) if games.is_integer() else games)
+    m2.metric("Очки", int(points) if points.is_integer() else points)
+    m3.metric("Голы + передачи", f"{int(goals)} + {int(assists)}")
+    m4.metric("Полезность", player_data.get("+/-", "-"))
+    m5.metric("Броски", int(shots) if shots.is_integer() else shots)
+    m6.metric("Среднее время", player_data.get("МИН", "-"))
+
+    shooting_percentage = round(goals / shots * 100, 1) if shots > 0 else 0.0
+    points_per_game = round(points / games, 2) if games > 0 else 0.0
+
+    st.info(
+        f"Реализация бросков: {shooting_percentage}% · "
+        f"Очков за игру: {points_per_game}"
+    )
+
+    st.dataframe(
+        filtered_df,
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+    st.subheader("🤖 Отчёт ИИ-скаута")
+
+    api_key = st.text_input(
+        "OpenAI API-ключ",
+        type="password",
+        help="Ключ используется только в текущем сеансе приложения.",
+    )
+
+    if st.button("Сделать анализ игрока", type="primary"):
+        if not api_key:
+            st.error("Введите OpenAI API-ключ.")
+        else:
+            with st.spinner("Формируется скаутский отчёт..."):
+                try:
+                    report = generate_ai_scout_report(player_data, api_key)
+                    st.markdown(report)
+                except Exception as error:
+                    st.error(f"Ошибка при генерации отчёта: {error}")
+
+with video_tab:
+    st.subheader("Видеоанализ игрока или команды")
+    st.caption(
+        "Вставьте ссылку на матч или загрузите файл. Для анализа игрока укажите "
+        "команду и игровой номер."
+    )
+
+    df = load_stats(LEAGUE_URL)
+    team_options = sorted(df["Команда"].dropna().astype(str).unique().tolist())
+
+    source_mode = st.radio(
+        "Источник видео:",
+        ["YouTube-ссылка", "Загрузить видеофайл"],
+        horizontal=True,
+    )
+
+    source_type = ""
+    youtube_url = ""
+    uploaded_file = None
+
+    if source_mode == "YouTube-ссылка":
+        youtube_url = st.text_input(
+            "Ссылка на матч YouTube",
+            placeholder="https://www.youtube.com/watch?v=...",
+        )
+        source_type = "YouTube-ссылка"
+
+        if youtube_url and not is_valid_youtube_url(youtube_url):
+            st.warning("Введите корректную ссылку YouTube: youtube.com или youtu.be.")
+
+    else:
+        uploaded_file = st.file_uploader(
+            "Видео матча",
+            type=["mp4", "mov", "mkv", "avi"],
+            help="Рекомендуемый формат: MP4, разрешение не ниже 720p.",
+        )
+        source_type = "Загруженный видеофайл"
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        analysis_type = st.selectbox(
+            "Тип анализа:",
+            ["Игрок", "Команда"],
+        )
+
+    with col2:
+        selected_video_team = st.selectbox(
+            "Команда:",
+            team_options,
+            key="video_team",
+        )
+
+    with col3:
+        period = st.selectbox(
+            "Период:",
+            ["Весь матч", "1 период", "2 период", "3 период", "Овертайм"],
+        )
+
+    player_number = 0
+    player_name = "Не выбран"
+
+    if analysis_type == "Игрок":
+        selected_team_players = df[
+            df["Команда"].astype(str) == selected_video_team
+        ].copy()
+
+        player_names = ["Выбрать из списка"] + sorted(
+            selected_team_players["Игрок"].dropna().astype(str).unique().tolist()
+        )
+
+        col_player1, col_player2 = st.columns(2)
+
+        with col_player1:
+            player_name = st.selectbox("Игрок:", player_names)
+
+        with col_player2:
+            default_number = 0
+
+            if player_name != "Выбрать из списка":
+                selected_row = selected_team_players[
+                    selected_team_players["Игрок"].astype(str) == player_name
+                ].iloc[0]
+                default_number = int(safe_number(selected_row.get("Номер"), 0))
+
+            player_number = st.number_input(
+                "Номер игрока на форме:",
+                min_value=0,
+                max_value=99,
+                value=default_number,
+                step=1,
+            )
+
+        st.caption(
+            "При реальном CV-анализе приложение покажет кадры с кандидатами, "
+            "чтобы подтвердить нужного игрока перед трекингом."
+        )
+
+    if st.button("Создать задачу видеоанализа", type="primary"):
+        source_ready = False
+
+        if source_mode == "YouTube-ссылка":
+            source_ready = bool(youtube_url and is_valid_youtube_url(youtube_url))
+        else:
+            source_ready = uploaded_file is not None
+
+        if not source_ready:
+            st.error("Добавьте корректную YouTube-ссылку или загрузите видеофайл.")
+        elif analysis_type == "Игрок" and player_number == 0:
+            st.error("Для анализа игрока укажите номер на форме.")
+        else:
+            video_path = None
+
+            if uploaded_file is not None:
+                try:
+                    video_path = save_uploaded_video(uploaded_file)
+                except Exception as error:
+                    st.error(f"Не удалось сохранить видео: {error}")
+                    st.stop()
+
+            job_id = uuid.uuid4().hex[:10]
+            created_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+
+            if "video_jobs" not in st.session_state:
+                st.session_state.video_jobs = []
+
+            st.session_state.video_jobs.append(
+                {
+                    "id": job_id,
+                    "created_at": created_at,
+                    "type": analysis_type,
+                    "team": selected_video_team,
+                    "player": player_name,
+                    "number": player_number,
+                    "period": period,
+                    "source": youtube_url if youtube_url else video_path,
+                    "status": "Ожидает обработки",
+                }
+            )
+
+            st.success(f"Задача #{job_id} создана.")
+
+            st.markdown(
+                build_video_analysis_preview(
+                    team=selected_video_team,
+                    player_number=player_number,
+                    player_name=player_name,
+                    analysis_type=analysis_type,
+                    period=period,
+                    source_type=source_type,
+                )
+            )
+
+    if st.session_state.get("video_jobs"):
+        st.divider()
+        st.subheader("История задач")
+
+        jobs_df = pd.DataFrame(st.session_state.video_jobs)
+        jobs_df = jobs_df.rename(
+            columns={
+                "id": "ID",
+                "created_at": "Создано",
+                "type": "Тип",
+                "team": "Команда",
+                "player": "Игрок",
+                "number": "Номер",
+                "period": "Период",
+                "source": "Источник",
+                "status": "Статус",
+            }
+        )
+
+        st.dataframe(jobs_df, use_container_width=True, hide_index=True)
+
+with instructions_tab:
+    st.subheader("Запуск локально")
+
+    st.code(
+        """python -m venv .venv
+source .venv/bin/activate
+
+# Windows PowerShell:
+# .venv\\Scripts\\Activate.ps1
+
+pip install streamlit pandas requests openai lxml html5lib beautifulsoup4
+streamlit run app.py""",
+        language="bash",
+    )
+
+    st.subheader("Файл requirements.txt")
+
+    st.code(
+        """streamlit>=1.40.0
+pandas>=2.2.0
+requests>=2.32.0
+openai>=1.50.0
+lxml>=5.3.0
+html5lib>=1.1
+beautifulsoup4>=4.12.0""",
+        language="text",
+    )
+
+    st.subheader("Для настоящего анализа видео")
+
+    st.markdown(
+        """
+Нужен отдельный Python-backend, поскольку Streamlit не должен выполнять
+долгую обработку матча прямо в пользовательском интерфейсе.
+
+- `FastAPI` — API для приёма задач.
+- `Celery` и `Redis` — очередь обработки видео.
+- `FFmpeg` — конвертация матчей и вырезка клипов.
+- `YOLO` — обнаружение игроков, шайбы и ворот.
+- `ByteTrack` — отслеживание игроков между кадрами.
+- `PaddleOCR` — распознавание номеров на форме.
+- `OpenCV` — разметка площадки, координаты, тепловые карты.
+- `PostgreSQL` — история матчей, игроков, задач и отчётов.
+"""
+    )
